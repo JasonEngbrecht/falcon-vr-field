@@ -1,0 +1,7 @@
+{
+  "name": "2026 REBUILT field (prototype)",
+  "model": "field2026_quest.glb",
+  "robotEyeHeight": 0.55,
+  "driverStations": [[8.2775425,-3.07975],[8.2775425,-1.25095],[8.2775425,1.8288],[-8.2775425,3.07975],[-8.2775425,1.25095],[-8.2775425,-1.8288]],
+  "source": "AdvantageScope Field3d_2026FRCFieldV2 (default-assets-v2), optimized with optimize.mjs"
+}

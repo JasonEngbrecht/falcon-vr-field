@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falcon Robotics VR Field</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0f14; font-family: system-ui, -apple-system, Segoe UI, sans-serif; color: #e8edf2; }
+  #panel { position: absolute; top: 12px; left: 12px; max-width: 320px; background: rgba(12,18,26,.88); border: 1px solid #2a3a4c; border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 1.45; }
+  #panel h1 { font-size: 15px; margin: 0 0 6px; }
+  #panel .views { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  #panel button { background: #1d2b3a; color: #e8edf2; border: 1px solid #36506b; border-radius: 6px; padding: 5px 8px; font-size: 12px; cursor: pointer; }
+  #panel button:hover { background: #28405a; }
+  #panel details { margin-top: 6px; }
+  #panel summary { cursor: pointer; color: #9fb7cf; }
+  #status { color: #9fb7cf; margin-top: 4px; }
+  kbd { background: #24313f; border-radius: 3px; padding: 0 4px; font-size: 11px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1 id="title">VR Field</h1>
+  <div>On a Quest: press <b>Enter VR</b> at the bottom of the page.</div>
+  <div class="views" id="views"></div>
+  <details>
+    <summary>Controls</summary>
+    <div><b>Quest</b>: left stick = walk, right stick = turn 30°, hold right trigger + release = teleport,
+      <kbd>A</kbd> next viewpoint, <kbd>B</kbd> robot-eye height, <kbd>X</kbd> tabletop model, <kbd>Y</kbd> hide/show game pieces.
+      Real walking works too.</div>
+    <div style="margin-top:4px"><b>Desktop</b>: drag to orbit, scroll to zoom, right-drag to pan.</div>
+  </details>
+  <div id="status">Loading field…</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ---------- config: field.json lives next to this page ----------
+const params = new URLSearchParams(location.search);
+const cfg = await fetch(params.get('field') || 'field.json').then(r => r.json());
+document.getElementById('title').textContent = cfg.name;
+const statusEl = document.getElementById('status');
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+renderer.xr.setFoveation(1);
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a2230);
+// Image-based light so CAD metal materials don't render black (computed once at load, cheap afterwards).
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2); sun.position.set(6, 12, 4); scene.add(sun);
+
+// Arena floor + grid beyond the carpet so teleporting off-field still lands somewhere sensible.
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshLambertMaterial({ color: 0x2b3340 }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = -0.02; scene.add(floor);
+const grid = new THREE.GridHelper(80, 80, 0x3b4656, 0x323c4a); grid.position.y = -0.015; scene.add(grid);
+
+// The player "rig": the headset camera and controllers ride on it, so moving the rig = locomotion.
+const rig = new THREE.Group(); scene.add(rig);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.03, 200);
+rig.add(camera);
+
+// ---------- load the field ----------
+const fieldRoot = new THREE.Group(); scene.add(fieldRoot);
+const gamePieces = [];
+const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+const onLoaded = gltf => {
+  gltf.scene.traverse(o => {
+    if (!o.isMesh) return;
+    if (/Fuel|Coral|Algae|Note|Cargo|Cone|Cube/i.test(o.name)) gamePieces.push(o);
+    const m = o.material;
+    if (m && m.metalness !== undefined) { m.metalness = Math.min(m.metalness, 0.35); m.roughness = Math.max(m.roughness, 0.45); }
+    if (m && m.opacity < 1) { m.transparent = true; m.depthWrite = false; m.side = THREE.DoubleSide; }
+  });
+  fieldRoot.add(gltf.scene);
+  statusEl.textContent = 'Field loaded. ' + (navigator.xr ? '' : '(No WebXR in this browser — desktop view only.)');
+  goToView(viewpoints.length - 1, false);
+};
+const onError = err => { statusEl.textContent = 'Could not load the field model: ' + (err.message || err); };
+if (cfg.modelJs) {
+  // Some hosts can't serve .glb files; the model can also ship base64-encoded inside a .js module.
+  import('./' + cfg.modelJs).then(mod => {
+    const bin = Uint8Array.from(atob(mod.default), c => c.charCodeAt(0));
+    loader.parse(bin.buffer, '', onLoaded, onError);
+  }).catch(onError);
+} else {
+  loader.load(cfg.model, onLoaded,
+    e => { if (e.total) statusEl.textContent = `Loading field… ${Math.round(100 * e.loaded / e.total)}%`; }, onError);
+}
+
+// ---------- viewpoints ----------
+// AdvantageScope field coords (x along field, y across, z up) -> three.js (x, y-up, z = -y).
+const viewpoints = [];
+const behind = 0.6; // drivers stand ~0.6 m behind the alliance wall line
+cfg.driverStations.forEach(([x, y], i) => {
+  const s = Math.sign(x);
+  viewpoints.push({ name: `Driver station ${i + 1} (${s > 0 ? '+X' : '−X'} end)`, pos: [x + s * behind, 0, -y], look: [0, 0, -y] });
+});
+viewpoints.push({ name: 'Field center', pos: [0, 0, 0], look: [-5, 0, 0] });
+viewpoints.push({ name: 'Overview (corner)', pos: [-9.5, 0, 5.5], look: [0, 0, 0], desktopHeight: 8 });
+
+const viewsEl = document.getElementById('views');
+viewpoints.forEach((v, i) => {
+  const b = document.createElement('button'); b.textContent = v.name; b.onclick = () => goToView(i, true); viewsEl.appendChild(b);
+});
+
+let viewIndex = viewpoints.length - 1;
+let robotEye = false;
+const ROBOT_EYE_HEIGHT = cfg.robotEyeHeight ?? 0.55; // metres; roughly a camera on a typical robot
+
+function goToView(i, announce) {
+  viewIndex = i;
+  const v = viewpoints[i];
+  if (renderer.xr.isPresenting) {
+    // Place the rig so the user's current head position lands on the viewpoint, facing the look target.
+    const head = new THREE.Vector3(); camera.getWorldPosition(head);
+    const desiredYaw = Math.atan2(-(v.look[0] - v.pos[0]), -(v.look[2] - v.pos[2]));
+    const headYaw = new THREE.Euler().setFromQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y;
+    rotateRigAroundHead(desiredYaw - headYaw);
+    camera.getWorldPosition(head);
+    rig.position.x += v.pos[0] - head.x;
+    rig.position.z += v.pos[2] - head.z;
+    if (announce) toast(v.name);
+  } else {
+    const h = v.desktopHeight ?? 1.65;
+    camera.position.set(v.pos[0], h, v.pos[2]);
+    controls.target.set(v.look[0], v.desktopHeight ? 0 : 1.2, v.look[2]);
+    if (!v.desktopHeight) { // first-person: put the orbit target just ahead so dragging looks around
+      const dir = new THREE.Vector3().subVectors(controls.target, camera.position).setY(0).normalize();
+      controls.target.copy(camera.position).addScaledVector(dir, 0.5);
+    }
+    controls.update();
+  }
+}
+
+// ---------- desktop controls ----------
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+renderer.xr.addEventListener('sessionstart', () => {
+  controls.enabled = false;
+  camera.position.set(0, 0, 0); rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0);
+  setTimeout(() => goToView(viewIndex, true), 300);
+});
+renderer.xr.addEventListener('sessionend', () => { controls.enabled = true; rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); goToView(viewIndex, false); });
+
+// ---------- VR toast (text panel floating in front of you) ----------
+const toastCanvas = document.createElement('canvas'); toastCanvas.width = 1024; toastCanvas.height = 128;
+const toastTex = new THREE.CanvasTexture(toastCanvas);
+const toastMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.1), new THREE.MeshBasicMaterial({ map: toastTex, transparent: true, depthTest: false }));
+toastMesh.position.set(0, -0.15, -1); toastMesh.renderOrder = 999; toastMesh.visible = false; camera.add(toastMesh);
+let toastUntil = 0;
+function toast(text) {
+  const g = toastCanvas.getContext('2d');
+  g.clearRect(0, 0, 1024, 128); g.fillStyle = 'rgba(10,16,24,.85)'; g.beginPath(); g.roundRect(0, 0, 1024, 128, 30); g.fill();
+  g.fillStyle = '#fff'; g.font = 'bold 56px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, 512, 66);
+  toastTex.needsUpdate = true; toastMesh.visible = true; toastUntil = performance.now() + 2200;
+}
+
+// ---------- controllers ----------
+const modelFactory = new XRControllerModelFactory();
+const hands = {}; // handedness -> { ray, grip, gamepad, prevButtons }
+for (let i = 0; i < 2; i++) {
+  const ray = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  grip.add(modelFactory.createControllerModel(grip));
+  rig.add(ray, grip);
+  ray.addEventListener('connected', e => { hands[e.data.handedness] = { ray, grip, source: e.data, prev: [] }; });
+  ray.addEventListener('disconnected', e => { delete hands[e.data.handedness]; });
+  ray.addEventListener('selectstart', () => { if (hands.right && hands.right.ray === ray) teleportAiming = true; });
+  ray.addEventListener('selectend', () => { if (hands.right && hands.right.ray === ray) { teleportAiming = false; doTeleport(); } });
+}
+
+// Teleport pointer
+let teleportAiming = false, teleportValid = false;
+const teleportPoint = new THREE.Vector3();
+const marker = new THREE.Mesh(new THREE.RingGeometry(0.22, 0.3, 40), new THREE.MeshBasicMaterial({ color: 0x40e0ff, side: THREE.DoubleSide }));
+marker.rotation.x = -Math.PI / 2; marker.visible = false; scene.add(marker);
+const beamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]);
+const beam = new THREE.Line(beamGeo, new THREE.LineBasicMaterial({ color: 0x40e0ff })); beam.visible = false; scene.add(beam);
+const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const raycaster = new THREE.Raycaster();
+
+function updateTeleport() {
+  const r = hands.right;
+  if (!teleportAiming || !r) { marker.visible = beam.visible = false; teleportValid = false; return; }
+  const origin = new THREE.Vector3(), dir = new THREE.Vector3(0, 0, -1);
+  r.ray.getWorldPosition(origin); dir.applyQuaternion(r.ray.getWorldQuaternion(new THREE.Quaternion()));
+  raycaster.set(origin, dir);
+  const hit = raycaster.ray.intersectPlane(floorPlane, teleportPoint);
+  teleportValid = !!hit && origin.distanceTo(teleportPoint) < 25;
+  marker.visible = beam.visible = teleportValid;
+  if (teleportValid) {
+    marker.position.copy(teleportPoint).setY(0.02);
+    beamGeo.setFromPoints([origin, teleportPoint]);
+  }
+}
+function doTeleport() {
+  if (!teleportValid) return;
+  const head = new THREE.Vector3(); camera.getWorldPosition(head);
+  rig.position.x += teleportPoint.x - head.x;
+  rig.position.z += teleportPoint.z - head.z;
+  marker.visible = beam.visible = false;
+}
+
+function rotateRigAroundHead(angle) {
+  const head = new THREE.Vector3(); camera.getWorldPosition(head);
+  rig.position.sub(head).applyAxisAngle(new THREE.Vector3(0, 1, 0), angle).add(head);
+  rig.rotation.y += angle;
+}
+
+// ---------- tabletop mode ----------
+let tabletop = false;
+function setTabletop(on) {
+  tabletop = on;
+  if (on) {
+    const head = new THREE.Vector3(); camera.getWorldPosition(head);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion())).setY(0).normalize();
+    fieldRoot.scale.setScalar(1 / 25);
+    fieldRoot.position.copy(head).addScaledVector(fwd, 0.9).setY(rig.position.y + 0.8);
+    fieldRoot.rotation.y = Math.atan2(fwd.x, fwd.z) + Math.PI / 2;
+    floor.visible = grid.visible = false;
+    toast('Tabletop model (X to return)');
+  } else {
+    fieldRoot.scale.setScalar(1); fieldRoot.position.set(0, 0, 0); fieldRoot.rotation.set(0, 0, 0);
+    floor.visible = grid.visible = true;
+    toast('Full scale');
+  }
+}
+
+// ---------- per-frame input ----------
+const clock = new THREE.Clock();
+let snapLatched = false;
+function pressed(h, idx) { const b = h.source.gamepad?.buttons[idx]; const now = !!(b && b.pressed); const was = !!h.prev[idx]; h.prev[idx] = now; return now && !was; }
+
+function handleInput(dt) {
+  const L = hands.left?.source.gamepad, R = hands.right?.source.gamepad;
+  if (L && !tabletop) {
+    const ax = L.axes[2] ?? 0, ay = L.axes[3] ?? 0;
+    if (Math.hypot(ax, ay) > 0.15) {
+      const speed = (L.buttons[1]?.pressed ? 4.5 : 2.0) * dt; // hold left grip to move faster
+      const yaw = new THREE.Euler().setFromQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y;
+      const fwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw)), right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+      rig.position.addScaledVector(fwd, -ay * speed).addScaledVector(right, ax * speed);
+    }
+  }
+  if (R) {
+    const tx = R.axes[2] ?? 0;
+    if (Math.abs(tx) > 0.7 && !snapLatched) { rotateRigAroundHead(-Math.sign(tx) * Math.PI / 6); snapLatched = true; }
+    if (Math.abs(tx) < 0.3) snapLatched = false;
+  }
+  if (hands.right && pressed(hands.right, 4)) { if (tabletop) setTabletop(false); goToView((viewIndex + 1) % viewpoints.length, true); }   // A
+  if (hands.right && pressed(hands.right, 5)) {                                                                                       // B
+    robotEye = !robotEye;
+    const head = new THREE.Vector3(); camera.getWorldPosition(head);
+    rig.position.y = robotEye ? rig.position.y - (head.y - ROBOT_EYE_HEIGHT) : 0;
+    toast(robotEye ? `Robot-eye view (${Math.round(ROBOT_EYE_HEIGHT * 39.37)} in)` : 'Standing view');
+  }
+  if (hands.left && pressed(hands.left, 4)) setTabletop(!tabletop);                                                                   // X
+  if (hands.left && pressed(hands.left, 5)) {                                                                                         // Y
+    const vis = !(gamePieces[0]?.visible ?? true); gamePieces.forEach(m => m.visible = vis); toast(vis ? 'Game pieces shown' : 'Game pieces hidden');
+  }
+}
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (renderer.xr.isPresenting) { handleInput(dt); updateTeleport(); }
+  else controls.update();
+  if (toastMesh.visible && performance.now() > toastUntil) toastMesh.visible = false;
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+</script>
+</body>
+</html>
